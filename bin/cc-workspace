@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# cc-workspace — open (or jump back to) the project workspace terminal.
+#
+# Bound to SUPER+SHIFT+P. One Alacritty window, given its own window class so
+# Hyprland can find it again, holding a persistent tmux session called "dev".
+# First launch drops you straight into the project picker.
+
+set -uo pipefail
+
+# Optional user config (PJ_ROOT, CC_WORKSPACE_SESSION). Environment wins.
+CC_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/project-grid/config"
+# shellcheck source=/dev/null
+[ -r "$CC_CONF" ] && . "$CC_CONF"
+
+SESSION="${CC_WORKSPACE_SESSION:-dev}"
+CLASS="cc-workspace"
+PJ_ROOT="${PJ_ROOT:-$HOME/Documents/project}"
+
+# Called with --inner from inside the terminal: attach, or create and pick.
+if [ "${1:-}" = "--inner" ]; then
+  if tmux has-session -t "=$SESSION" 2>/dev/null; then
+    exec tmux attach -t "=$SESSION"
+  fi
+  exec tmux new-session -s "$SESSION" -c "$PJ_ROOT" -n home \
+    "$HOME/.local/bin/pj; exec ${SHELL:-/bin/bash}"
+fi
+
+if [ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then
+  sig=$(ls -t "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/hypr" 2>/dev/null | head -1)
+  [ -n "$sig" ] && export HYPRLAND_INSTANCE_SIGNATURE="$sig"
+fi
+
+# Already open? Just focus it.
+addr=$(hyprctl clients -j 2>/dev/null \
+  | jq -r --arg c "$CLASS" '.[] | select(.class == $c) | .address' 2>/dev/null | head -1)
+if [ -n "$addr" ] && [ "$addr" != "null" ]; then
+  hyprctl dispatch focuswindow "address:${addr}" >/dev/null 2>&1
+  exit 0
+fi
+
+launch=(alacritty --class "$CLASS,$CLASS" -e "$HOME/.local/bin/cc-workspace" --inner)
+if command -v uwsm >/dev/null 2>&1; then
+  exec setsid uwsm app -- "${launch[@]}"
+else
+  exec setsid "${launch[@]}"
+fi

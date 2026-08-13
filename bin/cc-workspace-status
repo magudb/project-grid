@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# cc-workspace-status — one-line summary of every Claude pane in the workspace,
+# for the right-hand side of the tmux status bar.
+#
+# Answers the question you actually have when four panes are running:
+# "which one is blocked on me?"
+
+set -uo pipefail
+
+# shellcheck source=/dev/null
+. "$HOME/.local/bin/cc-pane-state" 2>/dev/null || exit 0
+
+[ -d "$CC_PANE_DIR" ] || exit 0
+
+now=${EPOCHSECONDS:-$(date +%s)}
+declare -a needy=() turn=() busy=()
+spend_5h="" spend_7d=""
+
+for cfile in "$CC_PANE_DIR"/*.claude; do
+  [ -e "$cfile" ] || continue
+  repo="" ts=0 lim5h="" lim7d=""
+  while IFS='=' read -r k v; do
+    case "$k" in repo) repo="$v" ;; ts) ts="$v" ;; lim5h) lim5h="$v" ;; lim7d) lim7d="$v" ;; esac
+  done <"$cfile"
+
+  # Skip panes whose Claude has exited.
+  [ -n "$repo" ] || continue
+  [ $((now - ${ts:-0})) -lt 90 ] || continue
+
+  # Rate limits are account-wide; any live pane reports the same numbers.
+  [ -n "$lim5h" ] && spend_5h="$lim5h"
+  [ -n "$lim7d" ] && spend_7d="$lim7d"
+
+  key="${cfile##*/}"; key="${key%.claude}"
+  state="" tool=""
+  if [ -r "$CC_PANE_DIR/${key}.state" ]; then
+    while IFS='=' read -r k v; do
+      case "$k" in state) state="$v" ;; tool) tool="$v" ;; esac
+    done <"$CC_PANE_DIR/${key}.state"
+  fi
+
+  case "$state" in
+    waiting) if [ "$tool" = "permission" ]; then needy+=("$repo"); else turn+=("$repo"); fi ;;
+    working) busy+=("$repo") ;;
+  esac
+done
+
+join() { local IFS=,; printf '%s' "$*"; }
+
+out=""
+[ "${#needy[@]}" -gt 0 ] && out+="#[fg=black,bg=yellow,bold] ⏵ $(join "${needy[@]}") #[default] "
+[ "${#turn[@]}" -gt 0 ]  && out+="#[fg=black,bg=blue,bold] ⏵ $(join "${turn[@]}") #[default] "
+[ "${#busy[@]}" -gt 0 ]  && out+="#[fg=green]● ${#busy[@]} running#[default] "
+
+if [ -n "$spend_7d" ] && [ "$spend_7d" != "null" ]; then
+  c="#[fg=brightblack]"
+  [ "$spend_7d" -ge 70 ] 2>/dev/null && c="#[fg=yellow]"
+  [ "$spend_7d" -ge 90 ] 2>/dev/null && c="#[fg=red,bold]"
+  out+="#[fg=brightblack]5h ${spend_5h}% ${c}7d ${spend_7d}%#[default] "
+fi
+
+printf '%s' "$out"

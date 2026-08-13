@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# cc-goto-waiting — jump to the pane that is blocked on you.
+#
+# Bound to <prefix> Space, and to a click on the waybar module. Permission
+# prompts win over idle prompts; among equals, the one waiting longest.
+#
+# Outside tmux (i.e. from waybar) it raises the workspace window first, then
+# selects the pane on the default tmux server.
+
+set -uo pipefail
+
+# shellcheck source=/dev/null
+. "$HOME/.local/bin/cc-pane-state" 2>/dev/null || exit 0
+[ -d "$CC_PANE_DIR" ] || exit 0
+
+if [ -z "${TMUX:-}" ]; then
+  "$HOME/.local/bin/cc-workspace" >/dev/null 2>&1
+  tmux has-session 2>/dev/null || exit 0
+fi
+
+now=${EPOCHSECONDS:-$(date +%s)}
+best_pane="" best_rank=99 best_since=$now
+
+for sfile in "$CC_PANE_DIR"/*.state; do
+  [ -e "$sfile" ] || continue
+  key="${sfile##*/}"; key="${key%.state}"
+
+  # Only consider panes with a Claude that is still reporting in.
+  cfile="$CC_PANE_DIR/${key}.claude"
+  [ -r "$cfile" ] || continue
+  ts=$(sed -n 's/^ts=//p' "$cfile" | head -1)
+  [ $((now - ${ts:-0})) -lt 90 ] || continue
+
+  state="" tool="" since=0
+  while IFS='=' read -r k v; do
+    case "$k" in state) state="$v" ;; tool) tool="$v" ;; since) since="$v" ;; esac
+  done <"$sfile"
+
+  [ "$state" = "waiting" ] || continue
+  case "$tool" in permission) rank=0 ;; *) rank=1 ;; esac
+
+  if [ "$rank" -lt "$best_rank" ] || { [ "$rank" -eq "$best_rank" ] && [ "${since:-0}" -lt "$best_since" ]; }; then
+    best_rank="$rank"; best_since="${since:-0}"; best_pane="%${key}"
+  fi
+done
+
+if [ -n "$best_pane" ]; then
+  tmux select-window -t "$best_pane" 2>/dev/null
+  tmux select-pane -t "$best_pane" 2>/dev/null
+else
+  tmux display-message "No pane is waiting on you" 2>/dev/null
+fi

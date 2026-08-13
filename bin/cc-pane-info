@@ -1,0 +1,203 @@
+#!/usr/bin/env bash
+# cc-pane-info — renders one tmux pane's border label.
+#
+# Called from pane-border-format as:
+#   #(cc-pane-info #{pane_id} #{pane_current_path} #{pane_width} #{pane_active})
+#
+# Emits tmux #[...] style markup. Never fails: a broken border is worse than a
+# plain one, so every lookup is best-effort.
+#
+# The label is assembled from segments that each know their printed width, then
+# trimmed to the pane: least useful segments are dropped first, so a narrow pane
+# keeps "which repo / does it need me / what is it doing" rather than chopping
+# the sentence in half.
+
+set -uo pipefail
+
+# shellcheck source=/dev/null
+. "$HOME/.local/bin/cc-pane-state" 2>/dev/null || exit 0
+
+pane_id="${1:-}"
+pane_path="${2:-$PWD}"
+pane_width="${3:-80}"
+pane_active="${4:-0}"
+
+key=$(cc_pane_key "$pane_id")
+
+repo="" dir="" model="" ctxflag="" effort="" thinking=0 fast=0 ctx="" task="" cost="" ts=0
+state="" tool="" since=0
+
+# Only ever read files we wrote ourselves, as key=value.
+read_kv() {
+  local f="$1" line k v
+  [ -r "$f" ] || return 0
+  while IFS= read -r line; do
+    k="${line%%=*}"; v="${line#*=}"
+    case "$k" in
+      repo|dir|model|ctxflag|effort|thinking|fast|ctx|task|cost|ts|state|tool|since)
+        printf -v "$k" '%s' "$v" ;;
+    esac
+  done <"$f"
+}
+read_kv "$CC_PANE_DIR/${key}.claude"
+read_kv "$CC_PANE_DIR/${key}.state"
+
+now=${EPOCHSECONDS:-$(date +%s)}
+
+# A pane whose statusline stopped reporting no longer has Claude in it.
+live=0
+[ -n "$repo" ] && [ $((now - ${ts:-0})) -lt 90 ] && live=1
+if [ "$live" = 0 ]; then
+  repo="${pane_path##*/}"
+  dir="$pane_path"
+fi
+
+d="#[fg=brightblack]"
+r="#[default]"
+gap="  "
+
+# ---------------------------------------------------------------- segments
+# Parallel arrays: name, markup, printed width. Order here is display order.
+names=() marks=() widths=()
+add() { names+=("$1"); marks+=("$2"); widths+=("$3"); }
+
+# state badge
+case "$([ "$live" = 1 ] && printf '%s' "$state")" in
+  waiting)
+    if [ "$tool" = "permission" ]; then
+      add badge "#[fg=black,bg=yellow,bold] ● NEEDS YOU ${r}" 13
+    else
+      add badge "#[fg=black,bg=blue,bold] ● YOUR TURN ${r}" 13
+    fi ;;
+  working) add badge "#[fg=green,bold]●${r}" 1 ;;
+  *)       [ "$live" = 1 ] && add badge "${d}○${r}" 1 ;;
+esac
+
+# project name
+if [ "$pane_active" = "1" ]; then
+  add repo "#[fg=blue,bold]${repo}${r}" "${#repo}"
+else
+  add repo "#[fg=blue]${repo}${r}" "${#repo}"
+fi
+
+# model · effort
+if [ "$live" = 1 ] && [ -n "$model" ]; then
+  m="#[fg=cyan]${model}"; mw=${#model}
+  if [ -n "$ctxflag" ]; then m+="${d}·${ctxflag}"; mw=$((mw + 1 + ${#ctxflag})); fi
+  if [ -n "$effort" ]; then m+="#[fg=cyan]·${effort}"; mw=$((mw + 1 + ${#effort})); fi
+  m+="$r"
+  if [ "${thinking:-0}" = "1" ]; then m+="#[fg=magenta]✻${r}"; mw=$((mw + 1)); fi
+  if [ "${fast:-0}" = "1" ]; then m+="#[fg=yellow]⚡${r}"; mw=$((mw + 1)); fi
+  add model "$m" "$mw"
+fi
+
+# git branch + dirty state
+if branch_info=$(timeout 1 git -C "$dir" --no-optional-locks status \
+    --porcelain=v2 --branch 2>/dev/null); then
+  branch=$(printf '%s\n' "$branch_info" | sed -n 's/^# branch\.head //p')
+  ab=$(printf '%s\n' "$branch_info" | sed -n 's/^# branch\.ab //p')
+  # grep -c prints 0 and exits 1 on no match — don't append a second 0.
+  changed=$(printf '%s\n' "$branch_info" | grep -c '^[12u] ' 2>/dev/null)
+  untracked=$(printf '%s\n' "$branch_info" | grep -c '^? ' 2>/dev/null)
+  if [ -n "$branch" ]; then
+    # Long branch names crowd everything else out. Keep the type prefix and the
+    # tail — feat/…-1234-thing stays distinguishable from feat/…-1234-other.
+    short="$branch"
+    if [ "${#short}" -gt 28 ]; then
+      prefix="${branch%%/*}"
+      tail_len=$(( 26 - ${#prefix} ))
+      if [ "$branch" != "$prefix" ] && [ "$tail_len" -ge 8 ]; then
+        short="${prefix}/…${branch: -$tail_len}"
+      else
+        short="…${branch: -27}"
+      fi
+    fi
+    g="#[fg=magenta]${short}${r}"; gw=${#short}
+    # A space before the counts, else "feat/hud-test+2" reads as a branch name.
+    if [ "${changed:-0}" -gt 0 ] || [ "${untracked:-0}" -gt 0 ]; then g+=" "; gw=$((gw + 1)); fi
+    if [ "${changed:-0}" -gt 0 ]; then g+="#[fg=yellow]~${changed}${r}"; gw=$((gw + 1 + ${#changed})); fi
+    if [ "${untracked:-0}" -gt 0 ]; then g+="#[fg=green]+${untracked}${r}"; gw=$((gw + 1 + ${#untracked})); fi
+    if [ -n "$ab" ]; then
+      ahead="${ab%% *}"; ahead="${ahead#+}"
+      behind="${ab##* }"; behind="${behind#-}"
+      if [ "$ahead" != "0" ]; then g+="${d}↑${ahead}${r}"; gw=$((gw + 1 + ${#ahead})); fi
+      if [ "$behind" != "0" ]; then g+="${d}↓${behind}${r}"; gw=$((gw + 1 + ${#behind})); fi
+    fi
+    add git "$g" "$gw"
+  fi
+fi
+
+# context window use
+if [ "$live" = 1 ] && [ -n "$ctx" ]; then
+  cc="#[fg=green]"
+  [ "$ctx" -ge 60 ] 2>/dev/null && cc="#[fg=yellow]"
+  [ "$ctx" -ge 85 ] 2>/dev/null && cc="#[fg=red,bold]"
+  add ctx "${cc}${ctx}%${r}" $(( ${#ctx} + 1 ))
+fi
+
+# how long this turn has been running
+if [ "$live" = 1 ] && [ "$state" = "working" ] && [ "${since:-0}" -gt 0 ]; then
+  el=$((now - since))
+  if [ "$el" -ge 60 ]; then elapsed="$((el / 60))m$((el % 60))s"; else elapsed="${el}s"; fi
+  add elapsed "#[fg=green]${elapsed}${r}" "${#elapsed}"
+fi
+
+# what Claude says it is working on
+[ "$live" = 1 ] && [ -n "$task" ] && add task "#[fg=white]${task}${r}" "${#task}"
+
+# ------------------------------------------------------------------ fit
+# Budget: pane width, less the two border characters tmux draws either side.
+budget=$((pane_width - 4))
+[ "$budget" -lt 8 ] && budget=8
+
+total() {
+  local t=0 i shown=0
+  for i in "${!names[@]}"; do
+    [ -n "${names[$i]}" ] || continue
+    t=$((t + widths[i]))
+    shown=$((shown + 1))
+  done
+  # two spaces between each visible segment
+  [ "$shown" -gt 1 ] && t=$((t + (shown - 1) * ${#gap}))
+  printf '%s' "$t"
+}
+
+drop() {
+  local want="$1" i
+  for i in "${!names[@]}"; do
+    if [ "${names[$i]}" = "$want" ]; then names[$i]=""; return 0; fi
+  done
+  return 1
+}
+
+# Shed detail in order of least usefulness until the label fits.
+for victim in elapsed ctx git model; do
+  [ "$(total)" -le "$budget" ] && break
+  drop "$victim"
+done
+
+# Still over? The task is the only elastic segment — shrink it, then drop it.
+if [ "$(total)" -gt "$budget" ]; then
+  for i in "${!names[@]}"; do
+    [ "${names[$i]}" = "task" ] || continue
+    over=$(( $(total) - budget ))
+    room=$(( widths[i] - over ))
+    if [ "$room" -ge 12 ]; then
+      task="${task:0:$((room - 1))}…"
+      marks[$i]="#[fg=white]${task}${r}"
+      widths[$i]=$room
+    else
+      names[$i]=""
+    fi
+    break
+  done
+fi
+
+out="" first=1
+for i in "${!names[@]}"; do
+  [ -n "${names[$i]}" ] || continue
+  if [ "$first" = 1 ]; then first=0; else out+="${d}${gap}${r}"; fi
+  out+="${marks[$i]}"
+done
+
+printf '%s' "$out"

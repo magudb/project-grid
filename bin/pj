@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# pj — open projects as a grid of Claude panes in tmux.
+#
+#   pj                 pick repos with fzf (Tab to multi-select), open them
+#                      side by side in a new tmux window
+#   pj api web         open those repos by name, no picker
+#   pj -a <repo>       add one repo as a pane in the current window
+#   pj -s <repo>       plain shell instead of claude
+#   pj -l              list known repos
+#
+# Repos are the git checkouts under $PJ_ROOT (default ~/Documents/project).
+
+set -uo pipefail
+
+# Optional user config (PJ_ROOT, CC_WORKSPACE_SESSION). Environment wins.
+CC_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/project-grid/config"
+# shellcheck source=/dev/null
+[ -r "$CC_CONF" ] && . "$CC_CONF"
+
+PJ_ROOT="${PJ_ROOT:-$HOME/Documents/project}"
+CMD="claude"
+MODE="new"
+
+usage() { sed -n '2,12p' "$0" | sed 's/^# \?//'; exit 0; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -a|--add)   MODE="add"; shift ;;
+    -s|--shell) CMD=""; shift ;;
+    -l|--list)  MODE="list"; shift ;;
+    -h|--help)  usage ;;
+    *) break ;;
+  esac
+done
+
+list_repos() {
+  find "$PJ_ROOT" -maxdepth 2 -name .git -not -path '*/node_modules/*' -print 2>/dev/null \
+    | sed 's|/\.git$||' | sort
+}
+
+if [ "$MODE" = "list" ]; then
+  list_repos | sed "s|^$PJ_ROOT/||"
+  exit 0
+fi
+
+# ------------------------------------------------------------ choose repos
+declare -a repos=()
+
+if [ $# -gt 0 ]; then
+  all=$(list_repos)
+  for want in "$@"; do
+    # exact directory name first, then substring
+    hit=$(printf '%s\n' "$all" | awk -v w="$want" 'tolower($0) ~ "/" tolower(w) "$"' | head -1)
+    [ -z "$hit" ] && hit=$(printf '%s\n' "$all" | grep -i -- "$want" | head -1)
+    if [ -n "$hit" ]; then
+      repos+=("$hit")
+    else
+      printf 'pj: no repo matching %s\n' "$want" >&2
+    fi
+  done
+else
+  command -v fzf >/dev/null 2>&1 || { echo "pj: fzf not found; pass repo names" >&2; exit 1; }
+  mapfile -t repos < <(
+    list_repos | sed "s|^$PJ_ROOT/||" \
+      | fzf --multi \
+            --prompt='projects> ' \
+            --header=$'Tab to select several · Enter to open\n' \
+            --height=60% --reverse --border \
+            --preview "cd $PJ_ROOT/{} 2>/dev/null && git --no-optional-locks log --oneline -8 --color=always 2>/dev/null || ls -1" \
+            --preview-window=right:45%:wrap \
+      | sed "s|^|$PJ_ROOT/|"
+  )
+fi
+
+[ "${#repos[@]}" -gt 0 ] || { echo "pj: nothing selected" >&2; exit 1; }
+
+[ -n "${TMUX:-}" ] || { echo "pj: not inside tmux — start one with 'tmux new -s dev'" >&2; exit 1; }
+
+open_pane() {  # $1 = target pane or "" for current, $2 = repo dir
+  local dir="$2"
+  if [ -n "$CMD" ]; then
+    tmux send-keys -t "$1" "cd $(printf '%q' "$dir") && clear && $CMD" C-m
+  else
+    tmux send-keys -t "$1" "cd $(printf '%q' "$dir") && clear" C-m
+  fi
+}
+
+if [ "$MODE" = "add" ]; then
+  for dir in "${repos[@]}"; do
+    pane=$(tmux split-window -h -c "$dir" -P -F '#{pane_id}')
+    open_pane "$pane" "$dir"
+  done
+  tmux select-layout even-horizontal >/dev/null 2>&1
+  exit 0
+fi
+
+# ------------------------------------------------------ build the grid window
+first="${repos[0]}"
+win=$(tmux new-window -c "$first" -n grid -P -F '#{window_id}')
+pane=$(tmux list-panes -t "$win" -F '#{pane_id}' | head -1)
+open_pane "$pane" "$first"
+
+for dir in "${repos[@]:1}"; do
+  pane=$(tmux split-window -t "$win" -h -c "$dir" -P -F '#{pane_id}')
+  open_pane "$pane" "$dir"
+done
+
+# Up to 3 across reads well on an ultrawide; beyond that go tiled.
+if [ "${#repos[@]}" -le 3 ]; then
+  tmux select-layout -t "$win" even-horizontal >/dev/null 2>&1
+else
+  tmux select-layout -t "$win" tiled >/dev/null 2>&1
+fi
+tmux select-pane -t "$(tmux list-panes -t "$win" -F '#{pane_id}' | head -1)"

@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# cc-pane-state — shared helpers for the Claude/tmux workspace HUD.
+#
+# State for each tmux pane lives in two small files on tmpfs:
+#   $CC_PANE_DIR/<pane>.claude  written by cc-statusline (model, effort, task, context, cost)
+#   $CC_PANE_DIR/<pane>.state   written by cc-hook-state (working / waiting / idle)
+#
+# Split in two so the statusline and the hooks never race on the same file.
+
+CC_PANE_DIR="${XDG_RUNTIME_DIR:-/tmp}/cc-panes"
+
+# cc_pane_key %12 -> 12 ; falls back to $TMUX_PANE
+cc_pane_key() {
+  local p="${1:-$TMUX_PANE}"
+  p="${p#%}"
+  printf '%s' "${p:-none}"
+}
+
+# cc_write_kv <file> <key=value>...  — atomic replace
+cc_write_kv() {
+  local target="$1"; shift
+  local tmp="${target}.$$"
+  printf '%s\n' "$@" >"$tmp" 2>/dev/null || return 0
+  mv -f "$tmp" "$target" 2>/dev/null || rm -f "$tmp" 2>/dev/null
+}

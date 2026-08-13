@@ -1,0 +1,16 @@
+// Add this module to ~/.config/waybar/config.jsonc, and put "custom/claude"
+// in your "modules-right" (or wherever you want it — first in the right-hand
+// group works well, since it collapses to nothing when no Claude is running).
+//
+// Then: omarchy restart waybar     (or: pkill -x waybar && waybar &)
+
+"custom/claude": {
+  "format": "{}",
+  "exec": "waybar-claude",
+  "return-type": "json",
+  "interval": 2,
+  "signal": 11,
+  "tooltip": true,
+  "on-click": "cc-goto-waiting",
+  "on-click-right": "cc-workspace"
+}

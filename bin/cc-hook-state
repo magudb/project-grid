@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# cc-hook-state — records what Claude is doing right now, per tmux pane.
+#
+# Wired to several Claude Code hooks in ~/.claude/settings.json:
+#   UserPromptSubmit -> working    PreToolUse -> working (+ tool name)
+#   Notification     -> waiting    Stop       -> idle
+#
+# Must be cheap and must never fail the hook: always exits 0.
+
+set -uo pipefail
+
+# shellcheck source=/dev/null
+. "$HOME/.local/bin/cc-pane-state" 2>/dev/null || exit 0
+
+state="${1:-}"
+input=""
+[ -t 0 ] || input=$(timeout 1 cat 2>/dev/null)
+
+[ -n "${TMUX_PANE:-}" ] || exit 0
+mkdir -p "$CC_PANE_DIR" 2>/dev/null || exit 0
+key=$(cc_pane_key)
+
+# Session over: drop the pane's HUD state so the border falls back to a plain
+# shell label instead of showing a dead session's model and task.
+if [ "$state" = "clear" ]; then
+  rm -f "$CC_PANE_DIR/${key}.claude" "$CC_PANE_DIR/${key}.state" 2>/dev/null
+  [ -n "${TMUX:-}" ] && tmux refresh-client -S 2>/dev/null
+  pkill -RTMIN+11 -x waybar 2>/dev/null || true
+  exit 0
+fi
+
+tool=""
+case "$state" in
+  working)
+    # PreToolUse passes the tool name; UserPromptSubmit does not.
+    if [ -n "$input" ]; then
+      tool=$(printf '%s' "$input" | jq -r '.tool_name // ""' 2>/dev/null)
+    fi
+    ;;
+  waiting)
+    # Distinguish "approve this?" from "I'm done, say something".
+    if [ -n "$input" ]; then
+      ntype=$(printf '%s' "$input" | jq -r '.notification_type // ""' 2>/dev/null)
+      case "$ntype" in
+        permission_prompt) tool="permission" ;;
+        idle_prompt)       tool="idle" ;;
+      esac
+    fi
+    ;;
+esac
+
+prev=""
+[ -r "$CC_PANE_DIR/${key}.state" ] && prev=$(sed -n 's/^state=//p' "$CC_PANE_DIR/${key}.state" | head -1)
+
+cc_write_kv "$CC_PANE_DIR/${key}.state" \
+  "state=${state}" \
+  "tool=${tool}" \
+  "since=${EPOCHSECONDS:-$(date +%s)}"
+
+# Nudge tmux so the border repaints immediately instead of at the next tick.
+if [ -n "${TMUX:-}" ]; then
+  tmux refresh-client -S 2>/dev/null || true
+fi
+
+# Push waybar only when the state actually changed — PreToolUse fires on every
+# single tool call and we don't want to signal the bar that often.
+if [ "$state" != "$prev" ]; then
+  pkill -RTMIN+11 -x waybar 2>/dev/null || true
+fi
+
+exit 0

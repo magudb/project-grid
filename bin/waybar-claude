@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# waybar-claude — Claude workspace indicator for waybar.
+#
+# Answers, without leaving whatever you're doing: is a Claude pane blocked on
+# me, and which repo is it? Reads the same per-pane state the tmux HUD uses.
+#
+# Emits waybar JSON: {"text":…, "class":…, "tooltip":…}
+# Empty text + class "hidden" collapses the module when no Claude is running.
+
+set -uo pipefail
+
+# shellcheck source=/dev/null
+. "$HOME/.local/bin/cc-pane-state" 2>/dev/null || { printf '{"text":"","class":"hidden"}\n'; exit 0; }
+
+emit() { # $1 text, $2 class, $3 tooltip
+  jq -cn --arg t "$1" --arg c "$2" --arg tip "$3" \
+    '{text:$t, class:$c, tooltip:$tip}' 2>/dev/null \
+    || printf '{"text":"","class":"hidden"}\n'
+}
+
+[ -d "$CC_PANE_DIR" ] || { emit "" hidden ""; exit 0; }
+
+now=${EPOCHSECONDS:-$(date +%s)}
+declare -a perm=() turn=() busy=() calm=() lines=()
+lim5h="" lim7d=""
+
+for cfile in "$CC_PANE_DIR"/*.claude; do
+  [ -e "$cfile" ] || continue
+
+  repo="" model="" effort="" ctx="" task="" ts=0 l5="" l7=""
+  while IFS='=' read -r k v; do
+    case "$k" in
+      repo) repo="$v" ;; model) model="$v" ;; effort) effort="$v" ;;
+      ctx) ctx="$v" ;; task) task="$v" ;; ts) ts="$v" ;;
+      lim5h) l5="$v" ;; lim7d) l7="$v" ;;
+    esac
+  done <"$cfile"
+
+  # Skip panes whose Claude has stopped reporting in.
+  [ -n "$repo" ] || continue
+  [ $((now - ${ts:-0})) -lt 90 ] || continue
+
+  # Rate limits are account-wide; any live pane reports the same numbers.
+  [ -n "$l5" ] && lim5h="$l5"
+  [ -n "$l7" ] && lim7d="$l7"
+
+  key="${cfile##*/}"; key="${key%.claude}"
+  state="" tool=""
+  if [ -r "$CC_PANE_DIR/${key}.state" ]; then
+    while IFS='=' read -r k v; do
+      case "$k" in state) state="$v" ;; tool) tool="$v" ;; esac
+    done <"$CC_PANE_DIR/${key}.state"
+  fi
+
+  case "$state" in
+    waiting) if [ "$tool" = "permission" ]; then perm+=("$repo"); mark="needs you"
+             else turn+=("$repo"); mark="your turn"; fi ;;
+    working) busy+=("$repo"); mark="working" ;;
+    *)       calm+=("$repo"); mark="idle" ;;
+  esac
+
+  detail="${repo}  —  ${mark}"
+  [ -n "$model" ] && detail+="  ·  ${model}${effort:+ ${effort}}"
+  [ -n "$ctx" ] && detail+="  ·  ${ctx}% ctx"
+  lines+=("$detail")
+  [ -n "$task" ] && lines+=("     ${task}")
+done
+
+total=$(( ${#perm[@]} + ${#turn[@]} + ${#busy[@]} + ${#calm[@]} ))
+if [ "$total" -eq 0 ]; then
+  emit "" hidden ""
+  exit 0
+fi
+
+join() { local IFS=", "; printf '%s' "$*"; }
+
+# Most urgent thing wins the badge.
+if [ "${#perm[@]}" -gt 0 ]; then
+  text="✻ $(join "${perm[@]}")"; class="permission"
+elif [ "${#turn[@]}" -gt 0 ]; then
+  text="✻ $(join "${turn[@]}")"; class="turn"
+elif [ "${#busy[@]}" -gt 0 ]; then
+  text="✻ ${#busy[@]}"; class="working"
+else
+  text="✻ ${total}"; class="idle"
+fi
+
+tip="Claude workspace — ${total} $([ "$total" = 1 ] && echo pane || echo panes)"
+for l in "${lines[@]}"; do tip+=$'\n'"$l"; done
+if [ -n "$lim7d" ] && [ "$lim7d" != "null" ]; then
+  tip+=$'\n'"────────"
+  tip+=$'\n'"usage   5h ${lim5h}%   ·   7d ${lim7d}%"
+fi
+tip+=$'\n'"────────"
+tip+=$'\n'"click to jump to the pane waiting on you"
+
+emit "$text" "$class" "$tip"

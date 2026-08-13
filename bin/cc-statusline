@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+# cc-statusline — Claude Code statusLine command.
+#
+# Two jobs:
+#   1. render the in-pane status line (fast; pure bash + one jq call)
+#   2. publish the session's facts so the tmux pane border can show them
+#
+# Wired up via ~/.claude/settings.json -> statusLine.command
+
+set -uo pipefail
+
+# shellcheck source=/dev/null
+. "$HOME/.local/bin/cc-pane-state"
+
+input=$(cat)
+[ -n "$input" ] || exit 0
+
+# One jq call for everything. The separator must NOT be whitespace: bash's read
+# collapses runs of whitespace IFS characters, so a tab-separated row silently
+# shifts every field after the first empty one. \x1f (unit separator) is safe,
+# and values are scrubbed of it (and of newlines) first.
+IFS=$'\037' read -r model_id model_name effort ctx_pct ctx_left task cwd project_dir \
+  cost thinking fast style lim5h lim7d session_id < <(
+  printf '%s' "$input" | jq -j '
+    def clean: tostring | gsub("[\n\r\u001f\t]"; " ");
+    [ (.model.id // "")
+    , (.model.display_name // "")
+    , (.effort.level // "")
+    , (.context_window.used_percentage // 0)
+    , (.context_window.remaining_percentage // 100)
+    , (.session_name // "")
+    , (.cwd // "")
+    , (.workspace.project_dir // .cwd // "")
+    , (.cost.total_cost_usd // 0)
+    , (if .thinking.enabled then "1" else "0" end)
+    , (if .fast_mode then "1" else "0" end)
+    , (.output_style.name // "default")
+    , (.rate_limits.five_hour.used_percentage // "")
+    , (.rate_limits.seven_day.used_percentage // "")
+    , (.session_id // "")
+    ] | map(clean) | join("\u001f")' 2>/dev/null
+)
+
+# A malformed payload must not publish garbage into the pane HUD.
+[ -n "$model_id" ] || [ -n "$project_dir" ] || exit 0
+
+# ---------------------------------------------------------------- shorthands
+
+# claude-opus-5[1m] -> opus ; keep the 1M-context marker separately
+short_model="${model_id#claude-}"
+ctx_flag=""
+case "$short_model" in
+  *"[1m]"*) ctx_flag="1m" ;;
+esac
+short_model="${short_model%%[*}"          # strip [1m]
+short_model="${short_model%%-*}"          # opus-5 -> opus
+[ -n "$short_model" ] || short_model="${model_name:-model}"
+
+repo="${project_dir##*/}"
+[ -n "$repo" ] || repo="${cwd##*/}"
+
+printf -v cost_fmt '%.2f' "${cost:-0}" 2>/dev/null || cost_fmt="0.00"
+
+# --------------------------------------------------- publish for tmux border
+
+if [ -n "${TMUX_PANE:-}" ]; then
+  mkdir -p "$CC_PANE_DIR" 2>/dev/null
+  key=$(cc_pane_key)
+  cc_write_kv "$CC_PANE_DIR/${key}.claude" \
+    "repo=${repo}" \
+    "dir=${project_dir}" \
+    "model=${short_model}" \
+    "ctxflag=${ctx_flag}" \
+    "effort=${effort}" \
+    "thinking=${thinking}" \
+    "fast=${fast}" \
+    "ctx=${ctx_pct}" \
+    "task=${task}" \
+    "cost=${cost_fmt}" \
+    "lim5h=${lim5h}" \
+    "lim7d=${lim7d}" \
+    "session=${session_id}" \
+    "ts=${EPOCHSECONDS:-$(date +%s)}"
+fi
+
+# ------------------------------------------------------------ in-pane render
+
+e=$'\033'
+dim="${e}[90m"; rst="${e}[0m"
+cyan="${e}[36m"; blue="${e}[34m"; mag="${e}[35m"
+grn="${e}[32m"; ylw="${e}[33m"; red="${e}[31m"; bold="${e}[1m"
+
+sep="${dim} │ ${rst}"
+out="${cyan}${bold}${short_model}${rst}"
+[ -n "$ctx_flag" ] && out+="${dim}·${ctx_flag}${rst}"
+[ -n "$effort" ] && out+="${dim}·${rst}${cyan}${effort}${rst}"
+[ "${thinking:-0}" = "1" ] && out+=" ${mag}✻${rst}"
+[ "${fast:-0}" = "1" ] && out+=" ${ylw}⚡${rst}"
+[ "${style:-default}" != "default" ] && out+=" ${dim}${style}${rst}"
+
+out+="${sep}${blue}${bold}${repo}${rst}"
+
+# git branch + dirty, one porcelain call
+if branch_info=$(timeout 1 git -C "${project_dir:-$cwd}" --no-optional-locks status \
+    --porcelain=v2 --branch 2>/dev/null); then
+  branch=$(printf '%s\n' "$branch_info" | sed -n 's/^# branch\.head //p')
+  ab=$(printf '%s\n' "$branch_info" | sed -n 's/^# branch\.ab //p')
+  # grep -c prints 0 and exits 1 on no match — don't add a second 0.
+  changed=$(printf '%s\n' "$branch_info" | grep -c '^[12u] ' 2>/dev/null)
+  untracked=$(printf '%s\n' "$branch_info" | grep -c '^? ' 2>/dev/null)
+  if [ -n "$branch" ]; then
+    out+="${sep}${mag}${branch}${rst}"
+    [ "${changed:-0}" -gt 0 ] && out+="${ylw}~${changed}${rst}"
+    [ "${untracked:-0}" -gt 0 ] && out+="${grn}+${untracked}${rst}"
+    if [ -n "$ab" ]; then
+      ahead="${ab%% *}"; behind="${ab##* }"
+      [ "${ahead#+}" != "0" ] && out+="${dim}↑${ahead#+}${rst}"
+      [ "${behind#-}" != "0" ] && out+="${dim}↓${behind#-}${rst}"
+    fi
+  fi
+fi
+
+# context meter
+ctx_n=${ctx_pct:-0}
+ctx_col="$grn"
+[ "$ctx_n" -ge 60 ] 2>/dev/null && ctx_col="$ylw"
+[ "$ctx_n" -ge 85 ] 2>/dev/null && ctx_col="$red"
+filled=$(( ctx_n / 10 )); [ "$filled" -gt 10 ] && filled=10
+bar=""
+for ((i = 0; i < 10; i++)); do
+  if [ "$i" -lt "$filled" ]; then bar+="▓"; else bar+="░"; fi
+done
+out+="${sep}${ctx_col}${bar} ${ctx_n}%${rst}"
+
+out+="${sep}${dim}\$${cost_fmt}${rst}"
+
+# rate limits — only worth screen space once they start to bite
+if [ -n "$lim7d" ] && [ "$lim7d" != "null" ]; then
+  lc="$dim"
+  [ "$lim7d" -ge 70 ] 2>/dev/null && lc="$ylw"
+  [ "$lim7d" -ge 90 ] 2>/dev/null && lc="$red"
+  out+="${sep}${dim}5h ${lim5h}%· ${lc}7d ${lim7d}%${rst}"
+fi
+
+printf '%s\n' "$out"

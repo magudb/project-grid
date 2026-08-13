@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# cc-code — raise the VS Code window already open on a repo, or open one.
+#
+# Bound to a double-click on a tmux pane border, and to <prefix> o.
+#
+# VS Code titles its windows "<file> - <repo> - Visual Studio Code", so the
+# repo's directory name is enough to find the right window in Hyprland.
+
+set -uo pipefail
+
+# shellcheck source=/dev/null
+. "$HOME/.local/bin/cc-pane-state" 2>/dev/null
+
+target="${1:-$PWD}"
+pane_id="${2:-${TMUX_PANE:-}}"
+
+# Prefer the project root Claude reported for this pane over the shell's cwd,
+# which may have wandered into a subdirectory.
+if [ -n "$pane_id" ] && [ -n "${CC_PANE_DIR:-}" ]; then
+  cfile="$CC_PANE_DIR/$(cc_pane_key "$pane_id").claude"
+  if [ -r "$cfile" ]; then
+    d=$(sed -n 's/^dir=//p' "$cfile" | head -1)
+    [ -n "$d" ] && [ -d "$d" ] && target="$d"
+  fi
+fi
+
+# Otherwise walk up to the enclosing git repo.
+if root=$(timeout 1 git -C "$target" rev-parse --show-toplevel 2>/dev/null); then
+  [ -n "$root" ] && target="$root"
+fi
+
+repo="${target##*/}"
+
+# hyprctl needs the instance signature; tmux may have started without it.
+if [ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then
+  sig=$(ls -t "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/hypr" 2>/dev/null | head -1)
+  [ -n "$sig" ] && export HYPRLAND_INSTANCE_SIGNATURE="$sig"
+fi
+
+addr=""
+if command -v hyprctl >/dev/null 2>&1; then
+  addr=$(hyprctl clients -j 2>/dev/null | jq -r --arg repo "$repo" '
+    .[]
+    | select(.class | test("^(code|Code|code-url-handler|code-insiders|VSCodium)$"; "i"))
+    | select(.title | endswith(" - " + $repo + " - Visual Studio Code")
+             or . == ($repo + " - Visual Studio Code"))
+    | .address' 2>/dev/null | head -1)
+fi
+
+if [ -n "$addr" ] && [ "$addr" != "null" ]; then
+  hyprctl dispatch focuswindow "address:${addr}" >/dev/null 2>&1
+  exit 0
+fi
+
+# No window for this repo yet — open one.
+if command -v uwsm >/dev/null 2>&1; then
+  setsid uwsm app -- code "$target" >/dev/null 2>&1 &
+else
+  setsid code "$target" >/dev/null 2>&1 &
+fi
+disown 2>/dev/null || true
+exit 0
