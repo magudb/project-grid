@@ -4,6 +4,13 @@
 # Wired to several Claude Code hooks in ~/.claude/settings.json:
 #   UserPromptSubmit -> working    PreToolUse -> working (+ tool name)
 #   Notification     -> waiting    Stop       -> idle
+#   SessionEnd       -> clear
+#
+# Also called by tmux to forget panes that have gone away. Two modes, because
+# tmux exposes different things depending on how the pane died:
+#   clear-pane <pane_id>  pane-exited, which knows the pane in #{hook_pane}
+#   prune                 after-kill-* , which does not — so ask tmux which
+#                         panes are still alive and drop the rest
 #
 # Must be cheap and must never fail the hook: always exits 0.
 
@@ -13,11 +20,55 @@ set -uo pipefail
 . "$HOME/.local/bin/cc-pane-state" 2>/dev/null || exit 0
 
 state="${1:-}"
+
+# tmux knows which pane went away but is not inside it, so these modes take the
+# pane from an argument rather than $TMUX_PANE. They have to come before the
+# $TMUX_PANE guard below, which would otherwise reject them.
+#
+# Note for anyone wiring this up by hand: pass #{hook_pane}, NOT #{pane_id}.
+# Inside a pane-exited hook, #{pane_id} expands to the *active* pane — so the
+# obvious-looking version of this deletes the state of a pane that is still
+# running, and blanks a live HUD instead of a dead one.
+if [ "$state" = "clear-pane" ]; then
+  key=$(cc_pane_key "${2:-}")
+  if [ -n "$key" ] && [ "$key" != "none" ]; then
+    rm -f "$CC_PANE_DIR/${key}.claude" "$CC_PANE_DIR/${key}.state" 2>/dev/null
+    cc_bar_refresh
+  fi
+  exit 0
+fi
+
+# after-kill-pane and friends expose no pane id at all, so work it out from the
+# other side: whatever tmux no longer lists is gone. Bail out rather than delete
+# anything if the query fails or comes back empty — an unreachable server must
+# not look like "every pane closed".
+if [ "$state" = "prune" ]; then
+  live=$(tmux list-panes -a -F '#{pane_id}' 2>/dev/null) || exit 0
+  [ -n "$live" ] || exit 0
+  # Delimited so :1: cannot match inside :12:
+  keys=":"
+  while IFS= read -r p; do
+    [ -n "$p" ] && keys="${keys}${p#%}:"
+  done <<LIVE
+$live
+LIVE
+  for f in "$CC_PANE_DIR"/*.claude "$CC_PANE_DIR"/*.state; do
+    [ -e "$f" ] || continue
+    k="${f##*/}"; k="${k%.*}"
+    case "$keys" in
+      *":${k}:"*) ;;
+      *) rm -f "$f" 2>/dev/null ;;
+    esac
+  done
+  cc_bar_refresh
+  exit 0
+fi
+
 input=""
-[ -t 0 ] || input=$(timeout 1 cat 2>/dev/null)
+[ -t 0 ] || input=$(cc_timeout 1 cat 2>/dev/null)
 
 [ -n "${TMUX_PANE:-}" ] || exit 0
-mkdir -p "$CC_PANE_DIR" 2>/dev/null || exit 0
+cc_pane_dir_ensure || exit 0
 key=$(cc_pane_key)
 
 # Session over: drop the pane's HUD state so the border falls back to a plain
@@ -25,7 +76,7 @@ key=$(cc_pane_key)
 if [ "$state" = "clear" ]; then
   rm -f "$CC_PANE_DIR/${key}.claude" "$CC_PANE_DIR/${key}.state" 2>/dev/null
   [ -n "${TMUX:-}" ] && tmux refresh-client -S 2>/dev/null
-  pkill -RTMIN+11 -x waybar 2>/dev/null || true
+  cc_bar_refresh
   exit 0
 fi
 
@@ -62,10 +113,10 @@ if [ -n "${TMUX:-}" ]; then
   tmux refresh-client -S 2>/dev/null || true
 fi
 
-# Push waybar only when the state actually changed — PreToolUse fires on every
-# single tool call and we don't want to signal the bar that often.
+# Push the desktop bar only when the state actually changed — PreToolUse fires
+# on every single tool call and the bar does not need that.
 if [ "$state" != "$prev" ]; then
-  pkill -RTMIN+11 -x waybar 2>/dev/null || true
+  cc_bar_refresh
 fi
 
 exit 0

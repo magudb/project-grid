@@ -10,7 +10,9 @@
 set -uo pipefail
 
 # shellcheck source=/dev/null
-. "$HOME/.local/bin/cc-pane-state"
+# Guarded like every other caller: without the helpers, `set -u` would fail
+# later on CC_PANE_DIR and print bash errors into the user's Claude pane.
+. "$HOME/.local/bin/cc-pane-state" 2>/dev/null || exit 0
 
 input=$(cat)
 [ -n "$input" ] || exit 0
@@ -26,8 +28,11 @@ IFS=$'\037' read -r model_id model_name effort ctx_pct ctx_left task cwd project
     [ (.model.id // "")
     , (.model.display_name // "")
     , (.effort.level // "")
-    , (.context_window.used_percentage // 0)
-    , (.context_window.remaining_percentage // 100)
+    # floor, not raw: these come back fractional (42.7), and bash arithmetic
+    # cannot divide a float — `filled=$(( ctx_n / 10 ))` below would be a
+    # syntax error and leave $filled unset for `set -u` to trip over.
+    , (.context_window.used_percentage // 0 | floor)
+    , (.context_window.remaining_percentage // 100 | floor)
     , (.session_name // "")
     , (.cwd // "")
     , (.workspace.project_dir // .cwd // "")
@@ -35,8 +40,12 @@ IFS=$'\037' read -r model_id model_name effort ctx_pct ctx_left task cwd project
     , (if .thinking.enabled then "1" else "0" end)
     , (if .fast_mode then "1" else "0" end)
     , (.output_style.name // "default")
-    , (.rate_limits.five_hour.used_percentage // "")
-    , (.rate_limits.seven_day.used_percentage // "")
+    # Same floor, but "" must stay "" — `"" | floor` is a jq error, and absent
+    # rate limits are the normal case early in a billing window.
+    , (if .rate_limits.five_hour.used_percentage == null then ""
+       else (.rate_limits.five_hour.used_percentage | floor) end)
+    , (if .rate_limits.seven_day.used_percentage == null then ""
+       else (.rate_limits.seven_day.used_percentage | floor) end)
     , (.session_id // "")
     ] | map(clean) | join("\u001f")' 2>/dev/null
 )
@@ -64,7 +73,7 @@ printf -v cost_fmt '%.2f' "${cost:-0}" 2>/dev/null || cost_fmt="0.00"
 # --------------------------------------------------- publish for tmux border
 
 if [ -n "${TMUX_PANE:-}" ]; then
-  mkdir -p "$CC_PANE_DIR" 2>/dev/null
+  cc_pane_dir_ensure
   key=$(cc_pane_key)
   cc_write_kv "$CC_PANE_DIR/${key}.claude" \
     "repo=${repo}" \
@@ -101,8 +110,7 @@ out="${cyan}${bold}${short_model}${rst}"
 out+="${sep}${blue}${bold}${repo}${rst}"
 
 # git branch + dirty, one porcelain call
-if branch_info=$(timeout 1 git -C "${project_dir:-$cwd}" --no-optional-locks status \
-    --porcelain=v2 --branch 2>/dev/null); then
+if branch_info=$(cc_git_status "${project_dir:-$cwd}"); then
   branch=$(printf '%s\n' "$branch_info" | sed -n 's/^# branch\.head //p')
   ab=$(printf '%s\n' "$branch_info" | sed -n 's/^# branch\.ab //p')
   # grep -c prints 0 and exits 1 on no match — don't add a second 0.

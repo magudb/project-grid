@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# cc-goto-pane <pane-key> — focus one specific tmux pane.
+#
+# The counterpart to cc-goto-waiting, which picks the pane for you. This one is
+# told which, so the menu bar can make every row in its list clickable rather
+# than only offering the single most urgent jump.
+#
+# <pane-key> is the pane id with or without its leading %, i.e. the same key the
+# state files are named after: %12 and 12 both mean pane %12.
+
+set -uo pipefail
+
+# shellcheck source=/dev/null
+. "$HOME/.local/bin/cc-pane-state" 2>/dev/null || exit 0
+
+key=$(cc_pane_key "${1:-}")
+[ -n "$key" ] && [ "$key" != "none" ] || exit 0
+
+pane="%${key}"
+
+# Outside tmux — a menu bar or bar click — the pane still resolves against the
+# default server, the same way cc-goto-waiting does.
+tmux select-window -t "$pane" 2>/dev/null
+tmux select-pane -t "$pane" 2>/dev/null
+
+exit 0

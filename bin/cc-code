@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
-# cc-code — raise the VS Code window already open on a repo, or open one.
+# cc-code — raise the editor window already open on a repo, or open one.
 #
 # Bound to a double-click on a tmux pane border, and to <prefix> o.
 #
-# VS Code titles its windows "<file> - <repo> - Visual Studio Code", so the
-# repo's directory name is enough to find the right window in Hyprland.
+# Finding the existing window is where the platforms part company. VS Code
+# titles its windows "<file> - <repo> - Visual Studio Code", so on Hyprland the
+# repo's directory name is enough to pick the right one out of `hyprctl
+# clients`. macOS has no equivalent window query, but it does not need one:
+# LaunchServices hands the path to the running instance, which already reuses
+# the window holding that folder.
 
 set -uo pipefail
 
 # shellcheck source=/dev/null
-. "$HOME/.local/bin/cc-pane-state" 2>/dev/null
+. "$HOME/.local/bin/cc-pane-state" 2>/dev/null || exit 0
 
 target="${1:-$PWD}"
 pane_id="${2:-${TMUX_PANE:-}}"
@@ -25,12 +29,30 @@ if [ -n "$pane_id" ] && [ -n "${CC_PANE_DIR:-}" ]; then
 fi
 
 # Otherwise walk up to the enclosing git repo.
-if root=$(timeout 1 git -C "$target" rev-parse --show-toplevel 2>/dev/null); then
+if root=$(cc_timeout 1 git -C "$target" rev-parse --show-toplevel 2>/dev/null); then
   [ -n "$root" ] && target="$root"
 fi
 
 repo="${target##*/}"
 
+# ------------------------------------------------------------------- macOS
+if [ "$CC_OS" = "Darwin" ]; then
+  # `open -a` both raises the app and reuses the window already on this folder,
+  # which is exactly what the hyprctl branch below does by hand. Try the app
+  # bundles by name so a VSCodium or Insiders install still works, then fall
+  # back to the CLI shim. No detaching helper is needed: `open` returns
+  # immediately and the app it launches belongs to launchd, not to this shell.
+  for app in "Visual Studio Code" "Visual Studio Code - Insiders" "VSCodium"; do
+    open -a "$app" "$target" >/dev/null 2>&1 && exit 0
+  done
+  if command -v code >/dev/null 2>&1; then
+    code "$target" >/dev/null 2>&1 &
+    disown 2>/dev/null || true
+  fi
+  exit 0
+fi
+
+# ------------------------------------------------------------------- Linux
 # hyprctl needs the instance signature; tmux may have started without it.
 if [ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then
   sig=$(ls -t "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/hypr" 2>/dev/null | head -1)
@@ -52,11 +74,14 @@ if [ -n "$addr" ] && [ "$addr" != "null" ]; then
   exit 0
 fi
 
-# No window for this repo yet — open one.
+# No window for this repo yet — open one. setsid is util-linux; if it is absent
+# the plain background launch is still correct, just not session-detached.
 if command -v uwsm >/dev/null 2>&1; then
   setsid uwsm app -- code "$target" >/dev/null 2>&1 &
-else
+elif command -v setsid >/dev/null 2>&1; then
   setsid code "$target" >/dev/null 2>&1 &
+else
+  code "$target" >/dev/null 2>&1 &
 fi
 disown 2>/dev/null || true
 exit 0

@@ -8,7 +8,8 @@
 #   pj -s <repo>       plain shell instead of claude
 #   pj -l              list known repos
 #
-# Repos are the git checkouts under $PJ_ROOT (default ~/Documents/project).
+# Repos are the git checkouts under $PJ_ROOT, which install.sh writes into
+# ~/.config/project-grid/config. Without it, the usual layouts are tried.
 
 set -uo pipefail
 
@@ -17,11 +18,29 @@ CC_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/project-grid/config"
 # shellcheck source=/dev/null
 [ -r "$CC_CONF" ] && . "$CC_CONF"
 
-PJ_ROOT="${PJ_ROOT:-$HOME/Documents/project}"
+# install.sh normally writes PJ_ROOT into the config sourced above. If it did
+# not — no config yet, or the guess missed — walk the usual layouts rather than
+# defaulting to one directory that probably does not exist and showing an empty
+# picker. macOS conventions come first; ~/Documents/project(s) is easy to get
+# wrong in either direction, so try both.
+if [ -z "${PJ_ROOT:-}" ]; then
+  for _d in "$HOME/Documents/projects" "$HOME/Documents/project" "$HOME/Developer" \
+            "$HOME/projects" "$HOME/code" "$HOME/src" "$HOME/dev" \
+            "$HOME/repos" "$HOME/work"; do
+    [ -d "$_d" ] && { PJ_ROOT="$_d"; break; }
+  done
+fi
+PJ_ROOT="${PJ_ROOT:-$HOME/code}"
 CMD="claude"
 MODE="new"
 
-usage() { sed -n '2,12p' "$0" | sed 's/^# \?//'; exit 0; }
+# Print the header block, however long it is. A fixed line range drifts as the
+# header is edited, and `sed 's/^# \?//'` leaves the prefixes on BSD sed, where
+# `\?` matches a literal question mark rather than making the space optional.
+usage() {
+  awk 'NR>1 { if ($0 !~ /^#/) exit; sub(/^#[[:space:]]?/, ""); print }' "$0"
+  exit 0
+}
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -60,13 +79,21 @@ if [ $# -gt 0 ]; then
   done
 else
   command -v fzf >/dev/null 2>&1 || { echo "pj: fzf not found; pass repo names" >&2; exit 1; }
-  mapfile -t repos < <(
+  # A read loop, not mapfile: mapfile is bash 4+, and `#!/usr/bin/env bash` can
+  # still land on Apple's bash 3.2 whenever PATH lacks Homebrew. There it failed
+  # *after* fzf had already taken your selections — the list came back empty and
+  # you got "nothing selected" with no hint why.
+  # $PJ_ROOT is quoted in the preview because fzf quotes {} but not the rest.
+  repos=()
+  while IFS= read -r _line; do
+    [ -n "$_line" ] && repos+=("$_line")
+  done < <(
     list_repos | sed "s|^$PJ_ROOT/||" \
       | fzf --multi \
             --prompt='projects> ' \
             --header=$'Tab to select several · Enter to open\n' \
             --height=60% --reverse --border \
-            --preview "cd $PJ_ROOT/{} 2>/dev/null && git --no-optional-locks log --oneline -8 --color=always 2>/dev/null || ls -1" \
+            --preview "cd \"$PJ_ROOT\"/{} 2>/dev/null && git --no-optional-locks log --oneline -8 --color=always 2>/dev/null || ls -1" \
             --preview-window=right:45%:wrap \
       | sed "s|^|$PJ_ROOT/|"
   )

@@ -1,19 +1,58 @@
 #!/usr/bin/env bash
 # cc-pane-state — shared helpers for the Claude/tmux workspace HUD.
 #
-# State for each tmux pane lives in two small files on tmpfs:
+# Sourced, never executed. Three jobs:
+#   1. say where per-pane state lives
+#   2. keep the Linux/macOS differences in one file instead of nine
+#   3. hold the few helpers more than one script needs
+#
+# State for each tmux pane lives in two small files:
 #   $CC_PANE_DIR/<pane>.claude  written by cc-statusline (model, effort, task, context, cost)
 #   $CC_PANE_DIR/<pane>.state   written by cc-hook-state (working / waiting / idle)
 #
 # Split in two so the statusline and the hooks never race on the same file.
 
-CC_PANE_DIR="${XDG_RUNTIME_DIR:-/tmp}/cc-panes"
+CC_OS="${CC_OS:-$(uname -s)}"
 
-# cc_pane_key %12 -> 12 ; falls back to $TMUX_PANE
+# Linux has a per-user tmpfs for exactly this job. macOS has no equivalent:
+# $TMPDIR is private but its value depends on how the process was launched, and
+# the tmux server, Claude Code and the hooks all have to agree on one path — a
+# disagreement would silently split the HUD in half. A bare /tmp agrees, but is
+# world-readable, and these files carry repo paths and task text. ~/.cache is
+# private, stable, and identical from every context.
+if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+  CC_PANE_DIR="$XDG_RUNTIME_DIR/cc-panes"
+else
+  CC_PANE_DIR="$HOME/.cache/cc-panes"
+fi
+
+# GNU timeout — always present on Linux, on macOS only via `brew install
+# coreutils` (which provides it as both `timeout` and `gtimeout`). Every caller
+# wraps a command whose output feeds one HUD segment, and a missing `timeout`
+# fails the whole pipeline: the segment would silently vanish rather than
+# degrade. So resolve it once and fall back to running the command untimed.
+# `command -v` is a builtin, so this costs no fork on the 3-second render path.
+if [ -z "${CC_TIMEOUT+set}" ]; then
+  if command -v timeout >/dev/null 2>&1; then CC_TIMEOUT="timeout"
+  elif command -v gtimeout >/dev/null 2>&1; then CC_TIMEOUT="gtimeout"
+  else CC_TIMEOUT=""
+  fi
+fi
+
+# cc_pane_key %12 -> 12 ; falls back to $TMUX_PANE, or "none" outside tmux
 cc_pane_key() {
-  local p="${1:-$TMUX_PANE}"
+  local p="${1:-${TMUX_PANE:-}}"
   p="${p#%}"
   printf '%s' "${p:-none}"
+}
+
+# cc_pane_dir_ensure — create the state directory, private. Cheap to re-call:
+# the common case is an existing directory and costs no process.
+cc_pane_dir_ensure() {
+  [ -d "$CC_PANE_DIR" ] && return 0
+  mkdir -p "$CC_PANE_DIR" 2>/dev/null || return 1
+  chmod 700 "$CC_PANE_DIR" 2>/dev/null
+  return 0
 }
 
 # cc_write_kv <file> <key=value>...  — atomic replace
@@ -22,4 +61,38 @@ cc_write_kv() {
   local tmp="${target}.$$"
   printf '%s\n' "$@" >"$tmp" 2>/dev/null || return 0
   mv -f "$tmp" "$target" 2>/dev/null || rm -f "$tmp" 2>/dev/null
+}
+
+# cc_timeout <seconds> <cmd>... — run cmd, time-boxed where possible
+cc_timeout() {
+  local secs="$1"; shift
+  if [ -n "$CC_TIMEOUT" ]; then
+    "$CC_TIMEOUT" "$secs" "$@"
+  else
+    "$@"
+  fi
+}
+
+# cc_git_status <dir> — porcelain v2 branch header plus entries, time-boxed.
+# Non-zero and silent for a non-repo, a missing directory or a wedged index.
+cc_git_status() {
+  cc_timeout 1 git -C "$1" --no-optional-locks status --porcelain=v2 --branch 2>/dev/null
+}
+
+# cc_bar_refresh — tell the desktop indicator to repaint now rather than at its
+# next tick. Best-effort and silent: no indicator is a normal state.
+#
+# macOS needs nothing here. cc-menubar watches $CC_PANE_DIR with a DispatchSource
+# and repaints when the directory changes, so writing the state file *is* the
+# notification. Push-signalling it as well would be a second mechanism to keep in
+# step for no gain.
+cc_bar_refresh() {
+  case "$CC_OS" in
+    Linux)
+      # Realtime signal, matched -x so `pkill waybar` can't also hit
+      # waybar-adjacent helpers. Darwin has no realtime signals at all.
+      pkill -RTMIN+11 -x waybar 2>/dev/null
+      ;;
+  esac
+  return 0
 }

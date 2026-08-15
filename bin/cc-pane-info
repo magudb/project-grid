@@ -92,8 +92,7 @@ if [ "$live" = 1 ] && [ -n "$model" ]; then
 fi
 
 # git branch + dirty state
-if branch_info=$(timeout 1 git -C "$dir" --no-optional-locks status \
-    --porcelain=v2 --branch 2>/dev/null); then
+if branch_info=$(cc_git_status "$dir"); then
   branch=$(printf '%s\n' "$branch_info" | sed -n 's/^# branch\.head //p')
   ab=$(printf '%s\n' "$branch_info" | sed -n 's/^# branch\.ab //p')
   # grep -c prints 0 and exits 1 on no match — don't append a second 0.

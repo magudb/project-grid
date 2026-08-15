@@ -16,6 +16,8 @@ SESSION="${CC_WORKSPACE_SESSION:-dev}"
 CLASS="cc-workspace"
 PJ_ROOT="${PJ_ROOT:-$HOME/Documents/project}"
 
+OS=$(uname -s)
+
 # Called with --inner from inside the terminal: attach, or create and pick.
 if [ "${1:-}" = "--inner" ]; then
   if tmux has-session -t "=$SESSION" 2>/dev/null; then
@@ -23,6 +25,18 @@ if [ "${1:-}" = "--inner" ]; then
   fi
   exec tmux new-session -s "$SESSION" -c "$PJ_ROOT" -n home \
     "$HOME/.local/bin/pj; exec ${SHELL:-/bin/bash}"
+fi
+
+# Everything below this point is Hyprland window management — find the window by
+# class, or launch Alacritty with a class to find it by next time. None of it
+# has a macOS counterpart: window identity there is the title, there is no
+# hyprctl to ask, and the global hotkey that would call this has no home either.
+# The half that matters is portable and above: `cc-workspace --inner`.
+if [ "$OS" = "Darwin" ]; then
+  printf 'cc-workspace: the window launcher is Linux/Hyprland only.\n' >&2
+  printf '  Open your terminal and run:  tmux new -A -s %s\n' "$SESSION" >&2
+  printf '  ...or, for the picker too:   cc-workspace --inner\n' >&2
+  exit 0
 fi
 
 if [ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then
@@ -41,6 +55,8 @@ fi
 launch=(alacritty --class "$CLASS,$CLASS" -e "$HOME/.local/bin/cc-workspace" --inner)
 if command -v uwsm >/dev/null 2>&1; then
   exec setsid uwsm app -- "${launch[@]}"
-else
+elif command -v setsid >/dev/null 2>&1; then
   exec setsid "${launch[@]}"
+else
+  exec "${launch[@]}"
 fi

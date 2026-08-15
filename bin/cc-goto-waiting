@@ -13,8 +13,12 @@ set -uo pipefail
 . "$HOME/.local/bin/cc-pane-state" 2>/dev/null || exit 0
 [ -d "$CC_PANE_DIR" ] || exit 0
 
+# Called from outside tmux — a waybar or menu bar click. On Linux the
+# workspace launcher raises the terminal window first so the pane we select is
+# actually on screen; on macOS there is no such launcher, so we just select the
+# pane and leave raising the terminal to the user.
 if [ -z "${TMUX:-}" ]; then
-  "$HOME/.local/bin/cc-workspace" >/dev/null 2>&1
+  [ "$CC_OS" = "Linux" ] && "$HOME/.local/bin/cc-workspace" >/dev/null 2>&1
   tmux has-session 2>/dev/null || exit 0
 fi
 
